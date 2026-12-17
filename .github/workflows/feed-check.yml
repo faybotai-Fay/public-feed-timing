@@ -1,0 +1,122 @@
+name: Public feed timing test
+on:
+  workflow_dispatch:
+    inputs:
+      start_ms:
+        description: UTC five-minute boundary in epoch milliseconds
+        type: string
+        required: true
+permissions: {}
+jobs:
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 23
+    steps:
+      - name: Compare public market message age
+        shell: bash
+        env:
+          START_MS: ${{ inputs.start_ms }}
+        run: |
+          env -i PATH="$PATH" START_MS="$START_MS" node --input-type=module <<'PROBE'
+          // Public market timing only. No auth, account calls, disk output or trade logic.
+          import { setTimeout as wait } from 'node:timers/promises';
+          import { createHash } from 'node:crypto';
+          
+          const start = Number(process.env.START_MS);
+          const smoke = process.argv.includes('--smoke');
+          const duration = smoke ? 12000 : 900000;
+          const end = start + duration;
+          if (!Number.isSafeInteger(start) || start < Date.now() - 2000 || start > Date.now() + 420000 ||
+              (!smoke && start % 300000 !== 0)) throw Error('Invalid or missed UTC start');
+          if (Object.keys(process.env).some(k => /^(http|https|all|polymarket|ipr)_proxy(_url)?$/i.test(k) && process.env[k]))
+            throw Error('Unexpected proxy environment');
+          
+          let bytes = 0, attempts = 0;
+          const limit = smoke ? 32000000 : 2000000000;
+          const result = {start, end, version: process.version, slots: [], samples: [], closes: [], errors: []};
+          function finish(reason) {
+            console.log('TIMING ' + JSON.stringify({...result, bytes, attempts, reason}));
+            process.exit(reason === 'complete' ? 0 : 1);
+          }
+          setTimeout(() => finish('deadline'), end - Date.now() + 4000);
+          async function discover(epoch) {
+            const slug = 'btc-updown-5m-' + epoch;
+            const r = await fetch('https://gamma-api.polymarket.com/markets/slug/' + slug,
+              {signal: AbortSignal.timeout(5000), redirect:'error'});
+            if (!r.ok) throw Error('metadata ' + r.status);
+            const b = await r.json();
+            const ids = JSON.parse(b.clobTokenIds);
+            if (b.slug !== slug || b.closed || !b.active || Date.parse(b.endDate) !== epoch*1000+300000 ||
+                !Array.isArray(ids) || ids.length !== 2 || ids[0] === ids[1] || !ids.every(id => /^\d+$/.test(id)))
+              throw Error('identity');
+            return ids;
+          }
+          const markets = new Map();
+          for (let t=Math.floor(start/300000)*300000; t<end; t+=300000) {
+            const epoch = Math.floor(t/300000)*300;
+            const ids = await discover(epoch);
+            markets.set(epoch,ids);
+            result.slots.push([epoch,createHash('sha256').update(ids.join(',')).digest('hex').slice(0,16)]);
+          }
+          if (Date.now() > start + 2000) finish('late');
+          await wait(Math.max(0,start-Date.now()));
+          let ws, slot, latest, opened, wire, ping, retry = 0;
+          function retire() {
+            const prior = ws;
+            ws = null;
+            latest = new Map();
+            prior?.close();
+          }
+          function connect(t) {
+            if (++attempts > 60) finish('connection-cap');
+            const ids = markets.get(slot);
+            const socket = new WebSocket('wss://ws-subscriptions-clob.polymarket.com/ws/market');
+            ws = socket;
+            opened = wire = ping = t;
+            socket.onopen = () => {
+              if (ws !== socket) return;
+              socket.send(JSON.stringify({type:'MARKET',assets_ids:ids}));
+            };
+            socket.onmessage = ({data}) => {
+              if (ws !== socket) return;
+              wire = Date.now();
+              bytes += Buffer.byteLength(data);
+              if (bytes > limit) finish('byte-cap');
+              if (data === 'PONG') return;
+              let body;
+              try { body = JSON.parse(data); } catch { return; }
+              for (const e of Array.isArray(body) ? body : [body]) {
+                const source = Number(e?.timestamp);
+                if (!Number.isSafeInteger(source) || source <= 0 || source > wire) continue;
+                const changes = e.event_type === 'book' ? [e] : e.event_type === 'price_change' ? e.price_changes : [];
+                if (!Array.isArray(changes)) continue;
+                for (const row of changes) if (ids.includes(row.asset_id)) latest.set(row.asset_id,source);
+              }
+            };
+            socket.onerror = () => { if (ws === socket) result.errors.push(Date.now()-start); };
+            socket.onclose = ({code}) => {
+              if (ws !== socket) return;
+              result.closes.push([Date.now()-start,code]);
+              ws = null; latest.clear(); retry = Date.now()+2000;
+            };
+          }
+          let index = 0;
+          while (Date.now() < end) {
+            const t = Date.now(), epoch = Math.floor(t/300000)*300;
+            if (t >= end) break;
+            if (slot !== epoch) { retire(); slot=epoch; retry=0; }
+            if (!ws && t >= retry) connect(t);
+            if (ws && ((ws.readyState === 0 && t-opened > 8000) || t-wire > 25000)) {
+              result.closes.push([t-start,'local-timeout']); retire(); retry=t+2000;
+            }
+            if (ws?.readyState === 1 && t-ping >= 10000) { ws.send('PING'); ping=t; }
+            if (t-start >= index*1000+500) {
+              const ages = markets.get(slot).map(id => t-latest.get(id));
+              result.samples.push([t-start,ages.every(Number.isFinite) ? Math.max(...ages) : null]);
+              index = Math.floor((t-start-500)/1000)+1;
+            }
+            await wait(100);
+          }
+          retire();
+          finish('complete');
+          PROBE
